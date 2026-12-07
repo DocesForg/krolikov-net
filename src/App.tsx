@@ -29,7 +29,7 @@ function ArtworkPreview({ src, alt, previewUrl }: { src?: string | null; alt: st
   };
 
   return <div className={`artwork-preview ${src ? "" : "artwork-placeholder"}`}>
-    {src ? <img src={src} crossOrigin="anonymous" alt={alt} className="cover" /> : <div className="cover placeholder" aria-hidden="true">♪</div>}
+    {src ? <img src={src} alt={alt} className="cover" /> : <div className="cover placeholder" aria-hidden="true">♪</div>}
     {previewUrl && <>
       <audio ref={audioRef} src={previewUrl} preload="none" onEnded={() => {
         setPlaying(false);
