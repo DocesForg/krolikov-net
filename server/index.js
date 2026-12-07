@@ -1,5 +1,7 @@
 import "dotenv/config";
 import express from "express";
+import swaggerUi from "swagger-ui-express";
+import openapiSpec from "./openapi.js";
 import multer from "multer";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -22,6 +24,13 @@ const memoryUpload = multer({
 const port = Number(process.env.PORT || 3001);
 const acoustIdKey = (process.env.ACOUSTID_CLIENT_KEY || "").trim();
 app.use(express.json({ limit: "1mb" }));
+
+// Interactive API documentation and the raw OpenAPI 3 specification.
+app.get("/api/openapi.json", (_req, res) => res.json(openapiSpec));
+app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openapiSpec, {
+  explorer: true,
+  customSiteTitle: "Krolikov.net API — Swagger",
+}));
 
 async function findArtwork(artist, title, album = null) {
   const searches = [];
