@@ -67,6 +67,20 @@ function scoreArtworkMatch({ artist, title, album }, candidate) {
     (albumExact ? 5 : albumRelated ? 2 : 0);
 }
 
+let musicBrainzQueue = Promise.resolve();
+let lastMusicBrainzRequestAt = 0;
+
+function fetchMusicBrainz(url, options) {
+  const request = musicBrainzQueue.then(async () => {
+    const waitMs = Math.max(0, lastMusicBrainzRequestAt + 1000 - Date.now());
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    lastMusicBrainzRequestAt = Date.now();
+    return fetch(url, options);
+  });
+  musicBrainzQueue = request.then(() => undefined, () => undefined);
+  return request;
+}
+
 async function findArtwork(artist, title, album = null) {
   if (!artist || !title) return null;
 
@@ -143,7 +157,7 @@ async function findArtwork(artist, title, album = null) {
       });
       if (search.type === "recording") params.set("inc", "releases");
 
-      const response = await fetch("https://musicbrainz.org/ws/2/" + search.type + "/?" + params, {
+      const response = await fetchMusicBrainz("https://musicbrainz.org/ws/2/" + search.type + "/?" + params, {
         headers: {
           "User-Agent": "Krolikov/0.3.0 (https://github.com/DocesForg/krolikov-net)",
           Accept: "application/json",
