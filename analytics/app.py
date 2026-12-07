@@ -71,11 +71,25 @@ def health():
 @app.post("/tracks")
 def save_track(payload: TrackInput):
     with SessionLocal() as session:
-        track = Track(**payload.model_dump())
-        session.add(track)
+        # Повторный поиск одной песни обновляет существующую запись,
+        # а не создаёт дубликат в аналитической базе.
+        track = session.query(Track).filter(
+            func.lower(Track.artist) == payload.artist.strip().lower(),
+            func.lower(Track.title) == payload.title.strip().lower(),
+        ).first()
+
+        if track is None:
+            track = Track(**payload.model_dump())
+            session.add(track)
+        else:
+            track.album = payload.album or track.album
+            if payload.lyrics.strip():
+                track.lyrics = payload.lyrics
+            track.source = payload.source
+
         session.commit()
         session.refresh(track)
-        return {"id": track.id, "artist": track.artist, "title": track.title}
+        return {"id": track.id, "artist": track.artist, "title": track.title, "saved": True}
 
 @app.post("/events")
 def save_event(payload: EventInput):
