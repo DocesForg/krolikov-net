@@ -33,6 +33,59 @@ app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openapiSpec, {
 }));
 
 async function findArtwork(artist, title, album = null) {
+  if (!artist || !title) return null;
+
+  // iTunes Search API is the primary artwork source. Unlike Cover Art Archive,
+  // it does not require resolving a MusicBrainz release first.
+  try {
+    const normalize = (value) => String(value || "")
+      .normalize("NFKD")
+      .toLocaleLowerCase()
+      .replace(/[\\u0300-\\u036f]/g, "")
+      .replace(/[^\\p{L}\\p{N}]+/gu, " ")
+      .trim();
+    const wantedArtist = normalize(artist);
+    const wantedTitle = normalize(title);
+    const url = new URL("https://itunes.apple.com/search");
+    url.searchParams.set("term", `${artist} ${title}`);
+    url.searchParams.set("media", "music");
+    url.searchParams.set("entity", "song");
+    url.searchParams.set("limit", "15");
+    url.searchParams.set("country", "us");
+
+    const response = await fetch(url, {
+      headers: { Accept: "application/json", "User-Agent": "Krolikov/0.3.0 (artwork lookup)" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.ok) {
+      const data = await response.json();
+      const candidates = (Array.isArray(data.results) ? data.results : [])
+        .filter((item) => item?.artworkUrl100 || item?.artworkUrl60)
+        .map((item) => {
+          const candidateArtist = normalize(item.artistName);
+          const candidateTitle = normalize(item.trackName);
+          const titleExact = candidateTitle === wantedTitle;
+          const artistExact = candidateArtist === wantedArtist;
+          const titleMatch = titleExact || (wantedTitle.length > 3 && candidateTitle.includes(wantedTitle));
+          const artistMatch = artistExact || candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist);
+          return {
+            item,
+            titleMatch,
+            artistMatch,
+            score: (titleExact ? 10 : titleMatch ? 4 : 0) + (artistExact ? 8 : artistMatch ? 3 : 0),
+          };
+        })
+        .filter((candidate) => candidate.titleMatch && candidate.artistMatch)
+        .sort((a, b) => b.score - a.score);
+      const artwork = candidates[0]?.item?.artworkUrl100 || candidates[0]?.item?.artworkUrl60;
+      if (artwork) return String(artwork)
+        .replace(/^http:/i, "https:")
+        .replace(/\\d+x\\d+bb\\./i, "600x600bb.");
+    }
+  } catch (error) {
+    console.warn("Не удалось получить обложку из iTunes:", error.message);
+  }
+
   const searches = [];
 
   if (album) {
