@@ -11,7 +11,7 @@ const BASE_AMBIENT_COLORS: [string, string, string] = ["#7655ff", "#00b9d6", "#e
 function getArtworkProxyUrl(src?: string | null) {
   if (!src) return undefined;
   if (src.startsWith("/api/artwork/image?")) return src;
-  return "/api/artwork/image?url=" + encodeURIComponent(src);
+  return new URL("/api/artwork/image?url=" + encodeURIComponent(src), window.location.origin).href;
 }
 
 function ArtworkPreview({ src, alt, previewUrl }: { src?: string | null; alt: string; previewUrl?: string }) {
