@@ -236,6 +236,39 @@ export default function App() {
     });
   };
 
+  // Сохраняем найденные тексты в PostgreSQL аналитического сервиса.
+  // Сохранение выполняется в фоне и не мешает отображению результатов поиска.
+  const saveLyricsForAnalytics = (items: import("./types/music").Lyrics[], source: string) => {
+    const tracks = items
+      .map((item) => ({
+        artist: String(item.artist || "").trim(),
+        title: String(item.track || "").trim(),
+        album: item.album || null,
+        lyrics: String(item.plainLyrics || item.syncedLyrics || "").trim(),
+        source,
+      }))
+      .filter((item) => item.artist && item.title && item.lyrics);
+
+    if (!tracks.length) return;
+
+    void Promise.allSettled(tracks.map(async (item) => {
+      const response = await fetch("/api/analytics/tracks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(item),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${response.status}`);
+      }
+    })).then((results) => {
+      const failed = results.filter((result) => result.status === "rejected");
+      if (failed.length) {
+        console.warn(`Не удалось сохранить ${failed.length} текстов в музыкальную аналитику.`, failed);
+      }
+    });
+  };
+
   const searchLyrics = async () => {
     if (!query.trim() || loading) return;
     dispatch(startLoading());
@@ -245,6 +278,7 @@ export default function App() {
       if (result.yandex?.artist && result.yandex.title) requestPreviews([{ artist: result.yandex.artist, title: result.yandex.title }]);
       requestPreviews(result.results.map((item) => ({ artist: item.artist, title: item.track })));
       dispatch(setLyrics(result.results));
+      saveLyricsForAnalytics(result.results, "lyrics_search");
       loadLyricsArtwork(result.results);
       if (result.results.length === 0) dispatch(setError("По вашему запросу ничего не найдено в LRCLIB."));
     } catch (e) { dispatch(setError(e instanceof Error ? e.message : "Ошибка поиска текста")); }
@@ -263,6 +297,7 @@ export default function App() {
       requestPreviews(result.results.map((item) => ({ artist: item.artist, title: item.track })));
       requestPreviews(result.recommendations);
       setGenreLyrics(result.results);
+      saveLyricsForAnalytics(result.results, "genre_search");
       void musicServices.loadArtwork(result.results).then(setGenreLyrics);
       if (result.results.length === 0) {
         dispatch(setError("Yandex подобрал песни, но тексты для них не найдены в LRCLIB."));
@@ -283,6 +318,7 @@ export default function App() {
       setYandexResult(null);
       requestPreviews(result.results.map((item) => ({ artist: item.artist, title: item.track })));
       dispatch(setLyrics(result.results));
+      saveLyricsForAnalytics(result.results, "recognized_track_lyrics");
       loadLyricsArtwork(result.results);
       if (result.results.length === 0) {
         dispatch(setError("Текст этого трека не найден в LRCLIB."));
@@ -296,6 +332,7 @@ export default function App() {
     setSimilarLyricsLoading(true);
     try {
       const result = await musicServices.searchSimilarLyrics(item.artist, item.track);
+      saveLyricsForAnalytics(result.results, "similar_lyrics");
       setSimilarLyrics(result.results);
       requestPreviews(result.results.map((item) => ({ artist: item.artist, title: item.track })));
       void musicServices.loadArtwork(result.results).then(setSimilarLyrics);
@@ -318,6 +355,7 @@ export default function App() {
       // Reuse the same LRCLIB mapping and enrichment flow as “Показать похожие”
       // on text-search cards, so these results include lyrics and album artwork.
       const result = await musicServices.searchSimilarLyrics(source.artist, source.title);
+      saveLyricsForAnalytics(result.results, "recognized_track_similar");
       setSimilarLyrics(result.results);
       requestPreviews(result.results.map((item) => ({ artist: item.artist, title: item.track })));
       void musicServices.loadArtwork(result.results).then(setSimilarLyrics);
