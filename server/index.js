@@ -32,25 +32,53 @@ app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openapiSpec, {
   customSiteTitle: "Krolikov.net API — Swagger",
 }));
 
+function normalizeArtworkText(value) {
+  return String(value || "")
+    .normalize("NFKD")
+    .toLocaleLowerCase()
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function artworkArtistCredit(item) {
+  const credit = item?.["artist-credit"];
+  if (!Array.isArray(credit)) return "";
+  return credit.map((part) => part?.name || part?.artist?.name || "").filter(Boolean).join(" ");
+}
+
+function scoreArtworkMatch({ artist, title, album }, candidate) {
+  const wantedArtist = normalizeArtworkText(artist);
+  const wantedTitle = normalizeArtworkText(title);
+  const wantedAlbum = normalizeArtworkText(album);
+  const candidateArtist = normalizeArtworkText(candidate.artist);
+  const candidateTitle = normalizeArtworkText(candidate.title);
+  const candidateAlbum = normalizeArtworkText(candidate.album);
+
+  const artistExact = candidateArtist === wantedArtist;
+  const artistRelated = candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist);
+  const titleExact = candidateTitle === wantedTitle;
+  const titleRelated = candidateTitle.includes(wantedTitle) || wantedTitle.includes(candidateTitle);
+  const albumExact = wantedAlbum && candidateAlbum === wantedAlbum;
+  const albumRelated = wantedAlbum && (candidateAlbum.includes(wantedAlbum) || wantedAlbum.includes(candidateAlbum));
+
+  if ((!artistExact && !artistRelated) || (!titleExact && !titleRelated)) return 0;
+  return (titleExact ? 12 : 6) + (artistExact ? 10 : 5) +
+    (albumExact ? 5 : albumRelated ? 2 : 0);
+}
+
 async function findArtwork(artist, title, album = null) {
   if (!artist || !title) return null;
 
-  // iTunes Search API is the primary artwork source. Unlike Cover Art Archive,
-  // it does not require resolving a MusicBrainz release first.
+  // iTunes remains the fastest source. Keep its exact artist/title matching first.
   try {
-    const normalize = (value) => String(value || "")
-      .normalize("NFKD")
-      .toLocaleLowerCase()
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .trim();
-    const wantedArtist = normalize(artist);
-    const wantedTitle = normalize(title);
+    const wantedArtist = normalizeArtworkText(artist);
+    const wantedTitle = normalizeArtworkText(title);
     const url = new URL("https://itunes.apple.com/search");
-    url.searchParams.set("term", `${artist} ${title}`);
+    url.searchParams.set("term", [artist, title, album].filter(Boolean).join(" "));
     url.searchParams.set("media", "music");
     url.searchParams.set("entity", "song");
-    url.searchParams.set("limit", "15");
+    url.searchParams.set("limit", "25");
     url.searchParams.set("country", "us");
 
     const response = await fetch(url, {
@@ -62,78 +90,203 @@ async function findArtwork(artist, title, album = null) {
       const candidates = (Array.isArray(data.results) ? data.results : [])
         .filter((item) => item?.artworkUrl100 || item?.artworkUrl60)
         .map((item) => {
-          const candidateArtist = normalize(item.artistName);
-          const candidateTitle = normalize(item.trackName);
+          const candidateArtist = normalizeArtworkText(item.artistName);
+          const candidateTitle = normalizeArtworkText(item.trackName);
           const titleExact = candidateTitle === wantedTitle;
           const artistExact = candidateArtist === wantedArtist;
           const titleMatch = titleExact || (wantedTitle.length > 3 && candidateTitle.includes(wantedTitle));
           const artistMatch = artistExact || candidateArtist.includes(wantedArtist) || wantedArtist.includes(candidateArtist);
           return {
             item,
-            titleMatch,
-            artistMatch,
             score: (titleExact ? 10 : titleMatch ? 4 : 0) + (artistExact ? 8 : artistMatch ? 3 : 0),
+            matched: titleMatch && artistMatch,
           };
         })
-        .filter((candidate) => candidate.titleMatch && candidate.artistMatch)
+        .filter((candidate) => candidate.matched)
         .sort((a, b) => b.score - a.score);
       const artwork = candidates[0]?.item?.artworkUrl100 || candidates[0]?.item?.artworkUrl60;
       if (artwork) return String(artwork)
         .replace(/^http:/i, "https:")
-        .replace(/\\d+x\\d+bb\\./i, "600x600bb.");
+        .replace(/\d+x\d+bb\./i, "600x600bb.");
     }
   } catch (error) {
     console.warn("Не удалось получить обложку из iTunes:", error.message);
   }
 
+  // MusicBrainz can return several releases for one recording. Collect and rank
+  // all candidates instead of trusting the first search result.
+  const candidates = new Map();
   const searches = [];
 
   if (album) {
-    searches.push(
-      new URLSearchParams({
-        query: `release:"${album}" AND artist:"${artist}"`,
-        fmt: "json",
-        limit: "3",
-      }),
-    );
+    searches.push({
+      type: "release",
+      query: 'release:"' + String(album).replace(/"/g, '\\"') + '" AND artist:"' + String(artist).replace(/"/g, '\\"') + '"',
+    });
   }
 
-  searches.push(
-    new URLSearchParams({
-      query: `recording:"${title}" AND artist:"${artist}"`,
-      fmt: "json",
-      limit: "3",
-    }),
-  );
+  searches.push({
+    type: "recording",
+    query: 'recording:"' + String(title).replace(/"/g, '\\"') + '" AND artist:"' + String(artist).replace(/"/g, '\\"') + '"',
+  });
+  searches.push({
+    type: "recording",
+    query: String(title) + " " + String(artist),
+  });
 
-  for (const params of searches) {
+  for (const search of searches) {
     try {
-      const response = await fetch(`https://musicbrainz.org/ws/2/${album && searches[0] === params ? "release" : "recording"}/?${params}`, {
-        headers: { "User-Agent": "Krolikov/0.2.0 (music search app)" },
-        signal: AbortSignal.timeout(7000),
+      const params = new URLSearchParams({
+        query: search.query,
+        fmt: "json",
+        limit: search.type === "release" ? "15" : "10",
       });
+      if (search.type === "recording") params.set("inc", "releases");
 
+      const response = await fetch("https://musicbrainz.org/ws/2/" + search.type + "/?" + params, {
+        headers: {
+          "User-Agent": "Krolikov/0.3.0 (https://github.com/DocesForg/krolikov-net)",
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(8000),
+      });
       if (!response.ok) continue;
 
       const data = await response.json();
-      const releaseId = album && searches[0] === params
-        ? data?.releases?.[0]?.id
-        : data?.recordings?.[0]?.releases?.[0]?.id;
+      if (search.type === "release") {
+        for (const release of data?.releases || []) {
+          if (!release?.id) continue;
+          const candidate = {
+            id: release.id,
+            artist: artworkArtistCredit(release),
+            title,
+            album: release.title || "",
+          };
+          const score = scoreArtworkMatch({ artist, title, album }, candidate);
+          if (score) candidates.set(release.id, { ...candidate, score });
+        }
+      } else {
+        for (const recording of data?.recordings || []) {
+          const recordingCandidate = {
+            artist: artworkArtistCredit(recording),
+            title: recording.title || "",
+            album: "",
+          };
+          const recordingScore = scoreArtworkMatch({ artist, title, album }, recordingCandidate);
+          if (!recordingScore) continue;
 
-      if (!releaseId) continue;
+          for (const release of recording.releases || []) {
+            if (!release?.id) continue;
+            const candidate = {
+              id: release.id,
+              artist: artworkArtistCredit(release) || recordingCandidate.artist,
+              title: recordingCandidate.title,
+              album: release.title || "",
+            };
+            const score = recordingScore + scoreArtworkMatch({ artist, title, album }, candidate);
+            const previous = candidates.get(release.id);
+            if (!previous || score > previous.score) candidates.set(release.id, { ...candidate, score });
+          }
+        }
+      }
+    } catch (error) {
+      console.warn("MusicBrainz artwork search failed (" + search.type + "):", error.message);
+    }
+  }
 
-      const cover = await fetch(`https://coverartarchive.org/release/${releaseId}/front-500`, {
-        signal: AbortSignal.timeout(7000),
+  const rankedReleases = [...candidates.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 8);
+
+  for (const release of rankedReleases) {
+    try {
+      const cover = await fetch("https://coverartarchive.org/release/" + release.id + "/front-500", {
+        headers: { Accept: "image/avif,image/webp,image/*" },
+        redirect: "follow",
+        signal: AbortSignal.timeout(8000),
       });
-
-      if (cover.ok) return cover.url.replace(/^http:/i, "https:");
+      if (cover.ok && cover.headers.get("content-type")?.startsWith("image/")) {
+        return cover.url.replace(/^http:/i, "https:");
+      }
     } catch {
-      // Переходим к следующему варианту поиска.
+      // У релиза может не быть обложки — проверяем следующий подходящий релиз.
     }
   }
 
   return null;
 }
+
+const artworkHostAllowed = (hostname) =>
+  hostname === "coverartarchive.org" ||
+  hostname.endsWith(".coverartarchive.org") ||
+  hostname === "mzstatic.com" ||
+  hostname.endsWith(".mzstatic.com") ||
+  hostname === "archive.org" ||
+  hostname.endsWith(".archive.org");
+
+app.get("/api/artwork/image", async (req, res) => {
+  const rawUrl = String(req.query.url || "");
+  if (!rawUrl || rawUrl.length > 2048) {
+    return res.status(400).json({ error: "Некорректный адрес обложки" });
+  }
+
+  let imageUrl;
+  try {
+    imageUrl = new URL(rawUrl);
+  } catch {
+    return res.status(400).json({ error: "Некорректный адрес обложки" });
+  }
+
+  if (imageUrl.protocol !== "https:" || imageUrl.username || imageUrl.password ||
+      imageUrl.port || !artworkHostAllowed(imageUrl.hostname.toLowerCase())) {
+    return res.status(403).json({ error: "Источник изображения не разрешён" });
+  }
+
+  try {
+    let upstream;
+    for (let redirectCount = 0; redirectCount <= 4; redirectCount += 1) {
+      if (!artworkHostAllowed(imageUrl.hostname.toLowerCase()) || imageUrl.protocol !== "https:") {
+        return res.status(403).json({ error: "Недопустимый адрес перенаправления" });
+      }
+
+      upstream = await fetch(imageUrl, {
+        headers: { Accept: "image/avif,image/webp,image/*" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (![301, 302, 303, 307, 308].includes(upstream.status)) break;
+      const location = upstream.headers.get("location");
+      if (!location || redirectCount === 4) {
+        return res.status(502).json({ error: "Слишком много перенаправлений изображения" });
+      }
+      imageUrl = new URL(location, imageUrl);
+    }
+
+    if (!upstream?.ok) return res.status(upstream?.status || 502).end();
+    const contentType = upstream.headers.get("content-type") || "";
+    if (!contentType.startsWith("image/")) {
+      return res.status(415).json({ error: "Источник вернул не изображение" });
+    }
+
+    const declaredLength = Number(upstream.headers.get("content-length") || 0);
+    if (declaredLength > 8 * 1024 * 1024) {
+      return res.status(413).json({ error: "Изображение слишком большое" });
+    }
+    const imageBuffer = Buffer.from(await upstream.arrayBuffer());
+    if (!imageBuffer.length || imageBuffer.length > 8 * 1024 * 1024) {
+      return res.status(413).json({ error: "Изображение слишком большое или пустое" });
+    }
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.send(imageBuffer);
+  } catch (error) {
+    console.warn("Не удалось проксировать обложку:", error.message);
+    return res.status(502).json({ error: "Не удалось загрузить изображение обложки" });
+  }
+});
 
 function mapRecording(recording) {
   const artist = recording?.artists?.[0]?.name || "";
