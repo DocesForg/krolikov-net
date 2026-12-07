@@ -8,9 +8,16 @@ import type { LyricsSearchResult, Track } from "./types/music";
 const BASE_AMBIENT_COLORS: [string, string, string] = ["#7655ff", "#00b9d6", "#ec4d9b"];
 
 
+function getArtworkProxyUrl(src?: string | null) {
+  if (!src) return undefined;
+  if (src.startsWith("/api/artwork/image?")) return src;
+  return "/api/artwork/image?url=" + encodeURIComponent(src);
+}
+
 function ArtworkPreview({ src, alt, previewUrl }: { src?: string | null; alt: string; previewUrl?: string }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
+  const imageSrc = getArtworkProxyUrl(src);
 
   const togglePlayback = async () => {
     const audio = audioRef.current;
@@ -28,22 +35,30 @@ function ArtworkPreview({ src, alt, previewUrl }: { src?: string | null; alt: st
     }
   };
 
-  return <div className={`artwork-preview ${src ? "" : "artwork-placeholder"}`}>
-    {src ? <img src={src} alt={alt} className="cover" /> : <div className="cover placeholder" aria-hidden="true">♪</div>}
+  const notifyArtworkLoaded = () => {
+    if (imageSrc) {
+      window.dispatchEvent(new CustomEvent("krolikov:artwork-loaded", {
+        detail: { src: imageSrc, alt },
+      }));
+    }
+  };
+
+  return <div className={"artwork-preview " + (src ? "" : "artwork-placeholder")}>
+    {imageSrc ? <img src={imageSrc} alt={alt} className="cover" onLoad={notifyArtworkLoaded} /> : <div className="cover placeholder" aria-hidden="true">♪</div>}
     {previewUrl && <>
       <audio ref={audioRef} src={previewUrl} preload="none" onEnded={() => {
         setPlaying(false);
-        window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: false, src, alt, audio: audioRef.current } }));
+        window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: false, src: imageSrc, alt, audio: audioRef.current } }));
       }}
         onPause={() => {
           setPlaying(false);
-          window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: false, src, alt, audio: audioRef.current } }));
+          window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: false, src: imageSrc, alt, audio: audioRef.current } }));
         }}
         onPlay={() => {
           setPlaying(true);
-          window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: true, src, alt, audio: audioRef.current } }));
+          window.dispatchEvent(new CustomEvent("krolikov:playback", { detail: { playing: true, src: imageSrc, alt, audio: audioRef.current } }));
         }} />
-      <button type="button" className="artwork-play" onClick={() => void togglePlayback()} aria-label={playing ? `Поставить на паузу: ${alt}` : `Прослушать фрагмент: ${alt}`} title={playing ? "Пауза" : "Слушать 30 секунд"}>
+      <button type="button" className="artwork-play" onClick={() => void togglePlayback()} aria-label={(playing ? "Поставить на паузу: " : "Прослушать фрагмент: ") + alt} title={playing ? "Пауза" : "Слушать 30 секунд"}>
         {playing ? <span className="pause-icon" aria-hidden="true" /> : <span className="play-icon" aria-hidden="true">▶</span>}
       </button>
       <span className="artwork-preview-label">30 сек.</span>
@@ -75,14 +90,95 @@ export default function App() {
 
   useEffect(() => {
     let activeAudio: HTMLAudioElement | null = null;
+    let activeArtwork: { src?: string | null; alt?: string } | null = null;
 
-    const resetPalette = () => setAmbientColors(BASE_AMBIENT_COLORS);
+    const resetPalette = () => {
+      activeArtwork = null;
+      setAmbientColors(BASE_AMBIENT_COLORS);
+    };
+
+    const applyArtworkPalette = (detail: { src?: string | null; alt?: string }) => {
+      const artwork = Array.from(document.querySelectorAll<HTMLImageElement>(".artwork-preview img"))
+        .find((img) =>
+          (detail.src && (img.currentSrc === detail.src || img.src === detail.src)) ||
+          (detail.alt && img.alt === detail.alt && img.complete && img.naturalWidth > 0)
+        );
+
+      if (!artwork?.complete || artwork.naturalWidth === 0) return;
+
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 32;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        if (!context) return;
+
+        context.drawImage(artwork, 0, 0, 32, 32);
+        const pixels = context.getImageData(0, 0, 32, 32).data;
+        const buckets = Array.from({ length: 6 }, () => ({ r: 0, g: 0, b: 0, n: 0, score: 0 }));
+
+        for (let i = 0; i < pixels.length; i += 4) {
+          const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+          if (pixels[i + 3] < 150) continue;
+          const max = Math.max(r, g, b), min = Math.min(r, g, b);
+          const brightness = r * 0.299 + g * 0.587 + b * 0.114;
+          const saturation = max === 0 ? 0 : (max - min) / max;
+          if (brightness < 65 || max < 90 || saturation < 0.28 || max - min < 35) continue;
+          if (brightness > 242 && saturation < 0.58) continue;
+
+          const delta = max - min;
+          let hue = 0;
+          if (delta > 0) {
+            if (max === r) hue = 60 * (((g - b) / delta) % 6);
+            else if (max === g) hue = 60 * ((b - r) / delta + 2);
+            else hue = 60 * ((r - g) / delta + 4);
+          }
+          if (hue < 0) hue += 360;
+
+          const bucket = Math.floor(hue / 60) % 6;
+          const weight = Math.pow(saturation, 1.7) * (0.45 + brightness / 255);
+          buckets[bucket].r += r * weight;
+          buckets[bucket].g += g * weight;
+          buckets[bucket].b += b * weight;
+          buckets[bucket].score += weight;
+          buckets[bucket].n++;
+        }
+
+        const vivid = buckets.filter((x) => x.n && x.score > 0).map((x) => {
+          const rgb = [x.r / x.score, x.g / x.score, x.b / x.score];
+          const avg = (rgb[0] + rgb[1] + rgb[2]) / 3;
+          let boosted = rgb.map((v) => avg + (v - avg) * 1.55);
+          const peak = Math.max(...boosted);
+          if (peak > 0) boosted = boosted.map((v) => Math.min(238, Math.max(0, v * Math.min(1.12, 225 / peak))));
+          return {
+            color: "#" + boosted.map((v) => Math.round(v).toString(16).padStart(2, "0")).join(""),
+            score: x.score,
+          };
+        }).sort((a, b) => b.score - a.score);
+
+        if (vivid.length) {
+          const fallback = ["#8b5cf6", "#22d3ee", "#fb7185"];
+          const selected = vivid.slice(0, 3).map((x) => x.color);
+          setAmbientColors([
+            selected[0] ?? fallback[0],
+            selected[1] ?? fallback[1],
+            selected[2] ?? fallback[2],
+          ] as [string, string, string]);
+        }
+      } catch (error) {
+        console.warn("Не удалось извлечь цвета обложки:", error);
+      }
+    };
+
     const handlePlayback = (event: Event) => {
-      const detail = (event as CustomEvent<{ playing: boolean; src?: string | null; alt?: string; audio?: HTMLAudioElement | null }>).detail;
+      const detail = (event as CustomEvent<{
+        playing: boolean;
+        src?: string | null;
+        alt?: string;
+        audio?: HTMLAudioElement | null;
+      }>).detail;
       const audio = detail.audio ?? null;
 
       if (!detail.playing) {
-        // Ignore delayed pause events from an older preview after another track has started.
         if (audio && activeAudio && audio !== activeAudio) return;
         if (!audio || audio === activeAudio) {
           activeAudio = null;
@@ -94,79 +190,29 @@ export default function App() {
 
       if (!audio) return;
       activeAudio = audio;
+      activeArtwork = { src: detail.src, alt: detail.alt };
       setIsPreviewPlaying(true);
 
-      // Only one preview may play at a time.
       document.querySelectorAll<HTMLAudioElement>(".artwork-preview audio").forEach((otherAudio) => {
         if (otherAudio !== audio && !otherAudio.paused) otherAudio.pause();
       });
 
-      const artwork = Array.from(document.querySelectorAll<HTMLImageElement>(".artwork-preview img"))
-        .find((img) => (detail.src && (img.currentSrc === detail.src || img.src === detail.src)) ||
-          (detail.alt && img.alt === detail.alt && img.complete && img.naturalWidth > 0));
-      if (artwork?.complete && artwork.naturalWidth > 0) {
-        try {
-          const canvas = document.createElement("canvas");
-          canvas.width = canvas.height = 32;
-          const context = canvas.getContext("2d", { willReadFrequently: true });
-          if (context) {
-            context.drawImage(artwork, 0, 0, 32, 32);
-            const pixels = context.getImageData(0, 0, 32, 32).data;
-            // Six hue buckets keep visually distinct colors (e.g. pink, green and blue)
-            // separate instead of grouping every red/pink shade into one channel bucket.
-            const buckets = Array.from({ length: 6 }, () => ({ r: 0, g: 0, b: 0, n: 0, score: 0 }));
-            for (let i = 0; i < pixels.length; i += 4) {
-              const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
-              if (pixels[i + 3] < 150) continue;
-              const max = Math.max(r, g, b), min = Math.min(r, g, b);
-              const brightness = r * 0.299 + g * 0.587 + b * 0.114;
-              const saturation = max === 0 ? 0 : (max - min) / max;
-              if (brightness < 65 || max < 90 || saturation < 0.28 || max - min < 35) continue;
-              if (brightness > 242 && saturation < 0.58) continue;
-              const delta = max - min;
-              let hue = 0;
-              if (delta > 0) {
-                if (max === r) hue = 60 * (((g - b) / delta) % 6);
-                else if (max === g) hue = 60 * ((b - r) / delta + 2);
-                else hue = 60 * ((r - g) / delta + 4);
-              }
-              if (hue < 0) hue += 360;
-              const bucket = Math.floor(hue / 60) % 6;
-              const weight = Math.pow(saturation, 1.7) * (0.45 + brightness / 255);
-              buckets[bucket].r += r * weight;
-              buckets[bucket].g += g * weight;
-              buckets[bucket].b += b * weight;
-              buckets[bucket].score += weight;
-              buckets[bucket].n++;
-            }
-            const vivid = buckets.filter((x) => x.n && x.score > 0).map((x) => {
-              const rgb = [x.r / x.score, x.g / x.score, x.b / x.score];
-              const avg = (rgb[0] + rgb[1] + rgb[2]) / 3;
-              let boosted = rgb.map((v) => avg + (v - avg) * 1.55);
-              const peak = Math.max(...boosted);
-              if (peak > 0) boosted = boosted.map((v) => Math.min(238, Math.max(0, v * Math.min(1.12, 225 / peak))));
-              return { color: "#" + boosted.map((v) => Math.round(v).toString(16).padStart(2, "0")).join(""), score: x.score };
-            }).sort((a, b) => b.score - a.score);
-            if (vivid.length) {
-              const fallback = ["#8b5cf6", "#22d3ee", "#fb7185"];
-              // Prefer three different hue families; use fallbacks only if the cover lacks enough colors.
-              const selected = vivid.slice(0, 3).map((x) => x.color);
-              setAmbientColors([
-                selected[0] ?? fallback[0],
-                selected[1] ?? fallback[1],
-                selected[2] ?? fallback[2],
-              ] as [string, string, string]);
-            }
-          }
-        } catch {
-          // If artwork pixels are blocked by CORS, keep the current palette.
-        }
+      applyArtworkPalette(activeArtwork);
+    };
+
+    const handleArtworkLoaded = (event: Event) => {
+      const detail = (event as CustomEvent<{ src?: string | null; alt?: string }>).detail;
+      if (activeAudio && activeArtwork &&
+          ((detail.src && detail.src === activeArtwork.src) || (detail.alt && detail.alt === activeArtwork.alt))) {
+        applyArtworkPalette(activeArtwork);
       }
     };
 
     window.addEventListener("krolikov:playback", handlePlayback);
+    window.addEventListener("krolikov:artwork-loaded", handleArtworkLoaded);
     return () => {
       window.removeEventListener("krolikov:playback", handlePlayback);
+      window.removeEventListener("krolikov:artwork-loaded", handleArtworkLoaded);
     };
   }, []);
 
