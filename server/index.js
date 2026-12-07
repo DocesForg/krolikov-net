@@ -41,8 +41,8 @@ async function findArtwork(artist, title, album = null) {
     const normalize = (value) => String(value || "")
       .normalize("NFKD")
       .toLocaleLowerCase()
-      .replace(/[\\u0300-\\u036f]/g, "")
-      .replace(/[^\\p{L}\\p{N}]+/gu, " ")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
       .trim();
     const wantedArtist = normalize(artist);
     const wantedTitle = normalize(title);
