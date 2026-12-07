@@ -73,7 +73,7 @@ async function findArtwork(artist, title, album = null) {
         signal: AbortSignal.timeout(7000),
       });
 
-      if (cover.ok) return cover.url;
+      if (cover.ok) return cover.url.replace(/^http:/i, "https:");
     } catch {
       // Переходим к следующему варианту поиска.
     }
