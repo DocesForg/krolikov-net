@@ -318,7 +318,7 @@ docker compose logs -f krolikov
 Исходный код проекта разделён на несколько основных частей. Клиентская часть размещена в `src`: `App.tsx` формирует основной интерфейс, `services` содержит обращения к backend, `store` — состояние Redux Toolkit, `types` — типы данных. В каталоге `server` находятся Express-маршруты и модули Yandex/Gemini. Каталог `analytics` содержит FastAPI-приложение, зависимости и Dockerfile.
 
 
-В реализации распознавания аудиофайла Класс `AcoustIdRecognitionService` формирует FormData и отправляет файл на `POST /api/recognize/file`. Multer принимает файл; максимальный размер — 20 МБ. Сервер запускает Chromaprint и передаёт fingerprint в AcoustID. Из кандидатов выбирается запись с наибольшим score, а `mapRecording` преобразует метаданные MusicBrainz во внутреннюю структуру Track. Временный файл удаляется после обработки, в том числе при ошибке.
+При распознавании аудиофайла класс `AcoustIdRecognitionService` формирует FormData и отправляет файл на `POST /api/recognize/file`. Multer принимает файл; максимальный размер — 20 МБ. Сервер запускает Chromaprint и передаёт fingerprint в AcoustID. Из кандидатов выбирается запись с наибольшим score, а `mapRecording` преобразует метаданные MusicBrainz во внутреннюю структуру Track. Временный файл удаляется после обработки, в том числе при ошибке.
 
 Если классическое распознавание не вернуло результат, клиентский метод `recognize` может вызвать `/api/yandex/recognize` и использовать Yandex AI Agent.
 
